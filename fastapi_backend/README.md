@@ -171,8 +171,8 @@ Final: KSh 129,885 (124,500 + 5,000 + 385)
 ## 🧪 Testing
 
 ```bash
-# Run tests
-pytest
+# Run API integration tests from fastapi_backend
+pytest -q
 
 # With coverage
 pytest --cov=app
@@ -183,22 +183,11 @@ pytest --cov=app
 ## 🗄️ Database Setup
 
 ### SQLite (Development)
-Default, no setup needed. File: `test.db`
+The example `.env` uses SQLite at `test.db`, so local development needs no database server.
 
 ### PostgreSQL (Production)
 
-1. **Create Database**
-```bash
-createdb rjw_global_fx
-```
-
-2. **Update .env**
-```
-DATABASE_URL=postgresql+asyncpg://user:password@localhost:5432/rjw_global_fx
-```
-
-3. **Run Application**
-Tables created automatically on startup.
+Render provisions a persistent managed PostgreSQL database and injects its connection string into the API service. The backend normalizes Render's PostgreSQL URL to use the asyncpg driver. Production runs with `DEBUG=false`; keep `DEBUG=true` only in local development.
 
 ---
 
@@ -208,10 +197,10 @@ See `.env.example` for all available options:
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| DATABASE_URL | sqlite | Database connection string |
+| DATABASE_URL | sqlite+aiosqlite:///./test.db | Database connection string |
 | SECRET_KEY | dev-key | JWT secret key |
 | ENVIRONMENT | development | dev/production |
-| DEBUG | true | Debug mode |
+| DEBUG | false | Debug mode (enable locally for API docs and reload) |
 | CORS_ORIGINS | localhost:3000 | Frontend URLs |
 | MIN_STAKE_KES | 50 | Minimum trade amount |
 | LOG_LEVEL | INFO | Logging level |

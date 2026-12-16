@@ -2,13 +2,22 @@
 
 import uuid
 from datetime import datetime
+from decimal import Decimal
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy import select, and_
+from sqlalchemy import select, and_, update
 from app.core.config import settings
-from app.models import Trade, TradeStatus, TradeDirection
+from app.models import Trade, TradeStatus, TradeDirection, User
 from app.schemas.trade import OpenPositionsResponse, PositionSummary, TradeCreate, TradeResponse
 from app.services.price_engine import price_engine
 from app.services.risk_service import RiskEngine
+
+
+class InsufficientBalanceError(Exception):
+    """Raised when an atomic trade opening cannot reserve the requested stake."""
+
+
+class TradeAlreadyClosedError(Exception):
+    """Raised when a trade is no longer open and cannot be settled again."""
 
 
 class TradeService:
@@ -74,41 +83,63 @@ class TradeService:
     
     @staticmethod
     async def create_trade(db: AsyncSession, user_id: str, trade_data: TradeCreate) -> Trade:
-        """Create a new trade."""
-        entry_price = trade_data.open_price or TradeService.get_live_price(trade_data.pair)
+        """Atomically reserve the stake and create a new trade."""
         normalized_user_id = TradeService._normalize_uuid(user_id)
-        leverage = max(1.0, min(float(trade_data.leverage or settings.DEFAULT_LEVERAGE), settings.MAX_LEVERAGE))
-        metrics = RiskEngine.calculate_position(
-            open_price=entry_price,
-            margin_kes=float(trade_data.stake_kes),
-            leverage=leverage,
-            direction=trade_data.direction.value,
-            maintenance_margin_ratio=settings.MAINTENANCE_MARGIN_RATIO,
-        )
-        
-        db_trade = Trade(
-            user_id=normalized_user_id,
-            pair=trade_data.pair,
-            direction=trade_data.direction,
-            stake_kes=trade_data.stake_kes,
-            leverage=metrics.leverage,
-            margin_required_kes=metrics.margin_required_kes,
-            notional_value_kes=metrics.notional_value_kes,
-            quantity_units=metrics.quantity_units,
-            liquidation_price=metrics.liquidation_price,
-            open_price=entry_price,
-            stop_loss_kes=trade_data.stop_loss_kes,
-            take_profit_kes=trade_data.take_profit_kes,
-            status=TradeStatus.OPEN,
-            risk_reward_ratio=(
-                round(float(trade_data.take_profit_kes) / float(trade_data.stop_loss_kes), 2)
-                if trade_data.stop_loss_kes and trade_data.take_profit_kes
-                else None
-            ),
-        )
-        
-        db.add(db_trade)
-        await db.commit()
+        stake = Decimal(str(trade_data.stake_kes))
+        try:
+            reservation = await db.execute(
+                update(User)
+                .where(User.id == normalized_user_id, User.balance_kes >= stake)
+                .values(balance_kes=User.balance_kes - stake)
+                .execution_options(synchronize_session=False)
+            )
+            if reservation.rowcount != 1:
+                raise InsufficientBalanceError
+
+            entry_price = (
+                trade_data.open_price
+                if trade_data.open_price is not None
+                else TradeService.get_live_price(trade_data.pair)
+            )
+            leverage = max(
+                1.0,
+                min(float(trade_data.leverage or settings.DEFAULT_LEVERAGE), settings.MAX_LEVERAGE),
+            )
+            metrics = RiskEngine.calculate_position(
+                open_price=entry_price,
+                margin_kes=float(trade_data.stake_kes),
+                leverage=leverage,
+                direction=trade_data.direction.value,
+                maintenance_margin_ratio=settings.MAINTENANCE_MARGIN_RATIO,
+            )
+
+            db_trade = Trade(
+                user_id=normalized_user_id,
+                pair=trade_data.pair,
+                direction=trade_data.direction,
+                stake_kes=trade_data.stake_kes,
+                leverage=metrics.leverage,
+                margin_required_kes=metrics.margin_required_kes,
+                notional_value_kes=metrics.notional_value_kes,
+                quantity_units=metrics.quantity_units,
+                liquidation_price=metrics.liquidation_price,
+                open_price=entry_price,
+                stop_loss_kes=trade_data.stop_loss_kes,
+                take_profit_kes=trade_data.take_profit_kes,
+                status=TradeStatus.OPEN,
+                risk_reward_ratio=(
+                    round(float(trade_data.take_profit_kes) / float(trade_data.stop_loss_kes), 2)
+                    if trade_data.stop_loss_kes and trade_data.take_profit_kes
+                    else None
+                ),
+            )
+
+            db.add(db_trade)
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+
         await db.refresh(db_trade)
         price_engine.update_net_exposure(
             trade_data.pair,
@@ -118,35 +149,92 @@ class TradeService:
         return db_trade
     
     @staticmethod
-    async def close_trade(db: AsyncSession, trade_id: str, exit_price: float | None = None) -> Trade:
-        """Close a trade and calculate P&L."""
+    async def close_trade(
+        db: AsyncSession,
+        user_id: str,
+        trade_id: str,
+        exit_price: float | None = None,
+    ) -> Trade | None:
+        """Atomically close an open trade and credit its payout exactly once."""
+        normalized_user_id = TradeService._normalize_uuid(user_id)
         normalized_trade_id = TradeService._normalize_uuid(trade_id)
-        result = await db.execute(select(Trade).where(Trade.id == normalized_trade_id))
+        result = await db.execute(
+            select(Trade).where(
+                Trade.id == normalized_trade_id,
+                Trade.user_id == normalized_user_id,
+            )
+        )
         trade = result.scalar_one_or_none()
         
         if not trade:
             return None
+        if trade.status != TradeStatus.OPEN:
+            raise TradeAlreadyClosedError
         
-        resolved_exit_price = exit_price or TradeService.get_live_price(trade.pair)
-        trade.close_price = resolved_exit_price
-        trade.status = TradeStatus.CLOSED
-        trade.close_time = datetime.utcnow()
-        trade.duration_seconds = int((trade.close_time - trade.open_time).total_seconds())
+        resolved_exit_price = (
+            exit_price if exit_price is not None else TradeService.get_live_price(trade.pair)
+        )
+        close_time = datetime.utcnow()
+        duration_seconds = int((close_time - trade.open_time).total_seconds())
         
         metrics = TradeService.build_position_snapshot(trade, resolved_exit_price)
         pnl = metrics["unrealized_pnl_kes"]
-        
+
+        margin = Decimal(str(trade.margin_required_kes or trade.stake_kes or 0))
+        payout = max(margin + Decimal(str(pnl)), Decimal("0")).quantize(Decimal("0.01"))
+        profit_percent = (
+            (pnl / float(margin)) * 100 if margin else 0.0
+        )
+
+        try:
+            close_result = await db.execute(
+                update(Trade)
+                .where(
+                    Trade.id == normalized_trade_id,
+                    Trade.user_id == normalized_user_id,
+                    Trade.status == TradeStatus.OPEN,
+                )
+                .values(
+                    close_price=resolved_exit_price,
+                    status=TradeStatus.CLOSED,
+                    close_time=close_time,
+                    duration_seconds=duration_seconds,
+                    profit_kes=pnl,
+                    profit_percent=profit_percent,
+                    payout_kes=payout,
+                )
+                .execution_options(synchronize_session=False)
+            )
+            if close_result.rowcount != 1:
+                await db.rollback()
+                raise TradeAlreadyClosedError
+
+            credit_result = await db.execute(
+                update(User)
+                .where(User.id == normalized_user_id)
+                .values(balance_kes=User.balance_kes + payout)
+                .execution_options(synchronize_session=False)
+            )
+            if credit_result.rowcount != 1:
+                raise LookupError("Trade owner no longer exists")
+
+            await db.commit()
+        except Exception:
+            await db.rollback()
+            raise
+
+        trade.close_price = resolved_exit_price
+        trade.status = TradeStatus.CLOSED
+        trade.close_time = close_time
+        trade.duration_seconds = duration_seconds
         trade.profit_kes = pnl
-        trade.profit_percent = (pnl / float(trade.margin_required_kes or trade.stake_kes or 1)) * 100
-        trade.payout_kes = max(float(trade.margin_required_kes or trade.stake_kes or 0) + pnl, 0.0)
+        trade.profit_percent = profit_percent
+        trade.payout_kes = payout
         price_engine.update_net_exposure(
             trade.pair,
             -float(trade.notional_value_kes or trade.stake_kes or 0),
             trade.direction == TradeDirection.LONG,
         )
-        
-        await db.commit()
-        await db.refresh(trade)
         return trade
     
     @staticmethod
