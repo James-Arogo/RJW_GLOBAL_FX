@@ -12,10 +12,21 @@ class Settings(BaseSettings):
     APP_NAME: str = "RJW GLOBAL FX - FastAPI Backend"
     APP_VERSION: str = "1.0.0"
     ENVIRONMENT: str = "development"
-    DEBUG: bool = True
+    DEBUG: bool = False
     
     # Database
     DATABASE_URL: str = "sqlite+aiosqlite:///./test.db"
+
+    @field_validator("DATABASE_URL", mode="before")
+    @classmethod
+    def use_async_postgres_driver(cls, value):
+        """Normalize provider PostgreSQL URLs for SQLAlchemy's async engine."""
+        if isinstance(value, str):
+            if value.startswith("postgres://"):
+                return value.replace("postgres://", "postgresql+asyncpg://", 1)
+            if value.startswith("postgresql://"):
+                return value.replace("postgresql://", "postgresql+asyncpg://", 1)
+        return value
     
     # Security
     SECRET_KEY: str = "your-super-secret-key-change-this-in-production"

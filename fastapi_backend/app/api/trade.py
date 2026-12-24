@@ -1,6 +1,6 @@
 """Trade endpoints."""
 
-from fastapi import APIRouter, HTTPException, Depends, status
+from fastapi import APIRouter, HTTPException, Depends, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
 from typing import Optional
 from app.core.database import get_db
@@ -8,7 +8,11 @@ from app.core.config import settings
 from app.models import TradeStatus
 from app.schemas.trade import OpenPositionsResponse, TradeCreate, TradeResponse
 from app.schemas.common import MessageResponse
-from app.services.trade_service import TradeService
+from app.services.trade_service import (
+    InsufficientBalanceError,
+    TradeAlreadyClosedError,
+    TradeService,
+)
 from app.utils.dependencies import get_current_user
 
 router = APIRouter(prefix="/trades", tags=["trades"])
@@ -36,18 +40,13 @@ async def create_trade(
             detail=f"Maximum leverage is {settings.MAX_LEVERAGE}x"
         )
 
-    if float(current_user.balance_kes) < trade_data.stake_kes:
+    try:
+        trade = await TradeService.create_trade(db, str(current_user.id), trade_data)
+    except InsufficientBalanceError as exc:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Insufficient balance"
-        )
-    
-    # Create trade
-    trade = await TradeService.create_trade(db, str(current_user.id), trade_data)
-    
-    # Deduct amount from balance
-    current_user.balance_kes = float(current_user.balance_kes) - trade_data.stake_kes
-    await db.commit()
+        ) from exc
     
     response = TradeService.serialize_trade(trade, include_live_metrics=True)
     response.disclaimer = settings.SIMULATION_DISCLAIMER
@@ -121,7 +120,7 @@ async def get_trade(
 @router.post("/{trade_id}/close", response_model=TradeResponse)
 async def close_trade(
     trade_id: str,
-    exit_price: Optional[float] = None,
+    exit_price: Optional[float] = Query(default=None, gt=0),
     db: AsyncSession = Depends(get_db),
     current_user = Depends(get_current_user)
 ):
@@ -135,12 +134,18 @@ async def close_trade(
         raise HTTPException(status_code=status.HTTP_403_FORBIDDEN, detail="Not authorized")
     
     # Close trade
-    closed_trade = await TradeService.close_trade(db, trade_id, exit_price)
-    
-    # Update user balance (add back stake + profit)
-    payout = float(closed_trade.payout_kes or 0)
-    current_user.balance_kes = float(current_user.balance_kes) + payout
-    await db.commit()
+    try:
+        closed_trade = await TradeService.close_trade(
+            db, str(current_user.id), trade_id, exit_price
+        )
+    except TradeAlreadyClosedError as exc:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Trade is no longer open",
+        ) from exc
+
+    if not closed_trade:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Trade not found")
     
     response = TradeService.serialize_trade(closed_trade, include_live_metrics=False)
     response.disclaimer = settings.SIMULATION_DISCLAIMER

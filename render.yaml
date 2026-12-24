@@ -1,3 +1,9 @@
+databases:
+  - name: rjw-global-fx-db
+    plan: basic-256mb
+    databaseName: rjw_global_fx
+    user: rjw_global_fx
+
 services:
   - type: web
     name: rjw-global-fx-api
@@ -13,11 +19,13 @@ services:
       - key: ENVIRONMENT
         value: production
       - key: DEBUG
-        value: "true"
+        value: "false"
       - key: LOG_LEVEL
         value: INFO
       - key: DATABASE_URL
-        value: sqlite+aiosqlite:///./render.db
+        fromDatabase:
+          name: rjw-global-fx-db
+          property: connectionString
       - key: SECRET_KEY
         generateValue: true
       - key: ALGORITHM

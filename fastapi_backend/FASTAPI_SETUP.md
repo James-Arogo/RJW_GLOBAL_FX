@@ -292,24 +292,12 @@ curl -X GET "http://localhost:8000/api/trades/" \
 
 ### PostgreSQL (Production)
 
-1. **Install PostgreSQL**:
+Local production-like environments can use:
 ```bash
-brew install postgresql  # macOS
-sudo apt-get install postgresql  # Linux
-```
-
-2. **Create Database**:
-```bash
-createdb rjw_global_fx
-```
-
-3. **Update `.env`**:
-```
 DATABASE_URL=postgresql+asyncpg://user:password@localhost:5432/rjw_global_fx
 ```
 
-4. **Run Application**:
-Tables are created automatically on startup.
+Render provisions the production PostgreSQL database and injects its connection string; the backend normalizes it for asyncpg. Production is configured with `DEBUG=false`. Local development remains on SQLite via `.env.example`.
 
 ---
 
@@ -351,8 +339,10 @@ LOG_LEVEL=INFO
 
 ### Run Tests
 ```bash
-pytest
+pytest -q
 ```
+
+The FastAPI integration tests cover atomic stake reservation, insufficient balance, and one-time trade settlement.
 
 ### With Coverage
 ```bash
